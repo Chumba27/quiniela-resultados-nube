@@ -1,0 +1,71 @@
+name: Generar Planillas Quiniela (Nube)
+
+on:
+  schedule:
+    # Horarios en UTC (Argentina UTC-3, de lunes a sábado)
+    # 10:45 AR (La Previa 10:15 + 30m)
+    - cron: '45 13 * * 1-6'
+    # 12:30 AR (La Primera 12:00 + 30m)
+    - cron: '30 15 * * 1-6'
+    # 15:30 AR (Matutina 15:00 + 30m)
+    - cron: '30 18 * * 1-6'
+    # 18:30 AR (Vespertina 18:00 + 30m)
+    - cron: '30 21 * * 1-6'
+    # 21:30 AR (Nocturna 21:00 + 30m) -> 00:30 UTC del día siguiente (Mar a Dom UTC = Lun a Sáb AR)
+    - cron: '30 0 * * 2-6,0'
+
+  workflow_dispatch:
+    inputs:
+      turno:
+        description: 'Turno a generar (auto detecta según la hora de Argentina)'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - previa
+          - primera
+          - matutina
+          - vespertina
+          - nocturna
+      fecha:
+        description: 'Fecha opcional YYYY-MM-DD (vacío = hoy en Argentina)'
+        required: false
+        default: ''
+
+concurrency:
+  group: quiniela-planillas-nube
+  cancel-in-progress: false
+
+jobs:
+  generar-y-subir:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: python -m pip install --upgrade pip && pip install pillow requests
+
+      - name: Generar planilla y subir a Google Drive
+        env:
+          GDRIVE_WEBHOOK_URL: ${{ secrets.GDRIVE_WEBHOOK_URL }}
+          GDRIVE_WEBHOOK_SECRET: ${{ secrets.GDRIVE_WEBHOOK_SECRET }}
+          TURNO: ${{ github.event.inputs.turno || 'auto' }}
+          FECHA: ${{ github.event.inputs.fecha || '' }}
+        run: python scripts/generar_planilla_cloud.py
+
+      - name: Guardar copia temporal como artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: planilla-${{ github.run_id }}
+          path: out/**/*.jpg
+          if-no-files-found: ignore
+          retention-days: 10
