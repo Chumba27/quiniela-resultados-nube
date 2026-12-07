@@ -9,7 +9,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import requests
+import urllib3
 from PIL import Image, ImageDraw, ImageFont
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 AR_TZ = ZoneInfo("America/Argentina/Buenos_Aires")
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -19,6 +22,12 @@ OUT_DIR = BASE_DIR / "out"
 
 QUESALIO_ENDPOINT = "https://production.quesalio.com/graphql"
 QUESALIO_IDS = "25,24,23,38,28,39"
+LOTBA_ENDPOINT = "https://quiniela.loteriadelaciudad.gob.ar/includes/resultados-data.php"
+
+HTTP_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; EZE-LAR-Cloud/1.0)",
+    "Accept-Language": "es-AR,es;q=0.9",
+}
 
 TURNO_LABELS = {
     "previa": "LA PREVIA 10:15",
@@ -47,21 +56,105 @@ SPANISH_MONTHS = {
 }
 
 
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+
+
 def ar_now() -> datetime.datetime:
     return datetime.datetime.now(AR_TZ)
 
 
-def detect_turno(now_dt: datetime.datetime) -> str:
+def detect_turno_and_date(now_dt: datetime.datetime) -> tuple[str, str]:
+    # Si un cron nocturno (21:30 AR) se demora en GitHub Actions y arranca después de las 00:00 AR,
+    # entre 00:00 y 06:59 AR corresponde a la Nocturna del día anterior.
+    if now_dt.hour < 7:
+        prev_day = (now_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+        return "nocturna", prev_day
+
+    today_iso = now_dt.strftime("%Y-%m-%d")
     mins = now_dt.hour * 60 + now_dt.minute
-    if mins < 11 * 60 + 30:
-        return "previa"
-    if mins < 14 * 60 + 30:
-        return "primera"
-    if mins < 17 * 60 + 30:
-        return "matutina"
-    if mins < 20 * 60 + 30:
-        return "vespertina"
-    return "nocturna"
+    if mins < 12 * 60 + 5:
+        return "previa", today_iso
+    if mins < 15 * 60 + 5:
+        return "primera", today_iso
+    if mins < 18 * 60 + 5:
+        return "matutina", today_iso
+    if mins < 21 * 60 + 5:
+        return "vespertina", today_iso
+    return "nocturna", today_iso
+
+
+def request_with_ssl_fallback(
+    method: str,
+    url: str,
+    session: requests.Session | None = None,
+    **kwargs,
+) -> requests.Response:
+    client = session or requests
+    kwargs.setdefault("timeout", 20)
+    try:
+        return client.request(method, url, **kwargs)
+    except requests.exceptions.SSLError:
+        kwargs["verify"] = False
+        return client.request(method, url, **kwargs)
+
+
+def get_from_lotba(turno: str, date_iso: str) -> dict:
+    res = {"ok": False, "values": {}, "error": ""}
+    try:
+        r = request_with_ssl_fallback("GET", LOTBA_ENDPOINT, headers=HTTP_HEADERS)
+        r.raise_for_status()
+        m = re.search(r"window\.RESULTADOS_DATA\s*=\s*(\[[\s\S]*?\]);", r.text)
+        if not m:
+            raise ValueError("No se encontró window.RESULTADOS_DATA en LOTBA")
+
+        arr = json.loads(m.group(1))
+        target_fecha = datetime.date.fromisoformat(date_iso).strftime("%d/%m/%Y")
+        turno_to_mod = {
+            "previa": "PREV",
+            "primera": "PRIM",
+            "matutina": "MATU",
+            "vespertina": "VESP",
+            "nocturna": "NOCT",
+        }
+        target_mod = turno_to_mod[turno]
+        juris_to_city = {
+            "51": "Ciudad",
+            "53": "Provincia",
+            "72": "Santa Fe",
+            "55": "Córdoba",
+            "59": "Entre Ríos",
+            "0": "Montevideo",
+        }
+
+        for item in arr:
+            if item.get("fecha") != target_fecha:
+                continue
+            if str(item.get("modalidad", "")).upper() != target_mod:
+                continue
+            juris = item.get("jurisdicciones") or {}
+            if not isinstance(juris, dict):
+                continue
+            for j_id, city in juris_to_city.items():
+                j_obj = juris.get(j_id)
+                if not isinstance(j_obj, dict):
+                    continue
+                nums = j_obj.get("numeros") or []
+                if not nums:
+                    continue
+                nums_sorted = sorted(nums, key=lambda x: int(x.get("pos", 99)))
+                cabeza = str(nums_sorted[0].get("val", "")).strip()
+                if re.fullmatch(r"\d{3,4}", cabeza):
+                    res["values"][city] = cabeza.zfill(4)
+
+        res["ok"] = True
+    except Exception as exc:
+        res["error"] = str(exc)
+    return res
 
 
 def get_from_quesalio(turno: str, date_iso: str) -> dict:
@@ -72,10 +165,11 @@ def get_from_quesalio(turno: str, date_iso: str) -> dict:
             f"  {turno}(ids: $ids, date: $date) {{ city value }}\n"
             f"}}"
         )
-        r = requests.post(
+        r = request_with_ssl_fallback(
+            "POST",
             QUESALIO_ENDPOINT,
+            headers=HTTP_HEADERS,
             json={"query": query, "variables": {"ids": QUESALIO_IDS, "date": f"{date_iso}T00:00:00.000Z"}},
-            timeout=20,
         )
         r.raise_for_status()
         items = r.json().get("data", {}).get(turno) or []
@@ -92,13 +186,51 @@ def get_from_quesalio(turno: str, date_iso: str) -> dict:
     return res
 
 
+def _parse_jugandoonline_rhome(turno: str, date_iso: str) -> dict:
+    res = {"ok": False, "values": {}, "error": ""}
+    r = request_with_ssl_fallback("GET", "https://www.jugandoonline.com.ar/rHome.aspx", headers=HTTP_HEADERS)
+    r.raise_for_status()
+    clean = re.sub(r"<script[\s\S]*?</script>", " ", r.text, flags=re.I)
+    clean = re.sub(r"<style[\s\S]*?</style>", " ", clean, flags=re.I)
+    clean = re.sub(r"<[^>]+>", " ", clean)
+    clean = re.sub(r"\s+", " ", clean).strip()
+
+    dt = datetime.date.fromisoformat(date_iso)
+    m_hdr = re.search(r"Sorteos\s+del\s+(?:[A-Za-zÁÉÍÓÚáéíóúñÑ]+\s+)?(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóúñÑ]+)", clean, re.I)
+    if not m_hdr:
+        raise ValueError("No se encontró encabezado de fecha en rHome.aspx")
+
+    day_num = int(m_hdr.group(1))
+    month_name = m_hdr.group(2).lower().replace("setiembre", "septiembre")
+    expected_month = SPANISH_MONTHS[dt.month]
+    if day_num != dt.day or month_name != expected_month:
+        res["error"] = f"Fecha rHome ({day_num} {month_name}) != {date_iso}"
+        return res
+
+    turno_idx = {"previa": 1, "primera": 2, "matutina": 3, "vespertina": 4, "nocturna": 5}[turno]
+    for city in ALL_CITIES:
+        city_esc = re.escape(city)
+        pat = (
+            rf"{city_esc}\s+Previa\s+(\d{{4}}|-{2,4})\s+Primera\s+(\d{{4}}|-{2,4})\s+"
+            rf"Matutina\s+(\d{{4}}|-{2,4})\s+Vespertina\s+(\d{{4}}|-{2,4})\s+Nocturna\s+(\d{{4}}|-{2,4})"
+        )
+        m = re.search(pat, clean, re.I)
+        if m:
+            cand = m.group(turno_idx).strip()
+            if re.fullmatch(r"\d{4}", cand):
+                res["values"][city] = cand
+
+    res["ok"] = True
+    return res
+
+
 def get_from_jugandoonline(turno: str, date_iso: str) -> dict:
     res = {"ok": False, "values": {}, "error": ""}
     try:
-        r = requests.get(
+        r = request_with_ssl_fallback(
+            "GET",
             "https://www.jugandoonline.com.ar/SorteosQuiniela3.aspx",
-            headers={"User-Agent": "Mozilla/5.0"},
-            timeout=20,
+            headers=HTTP_HEADERS,
         )
         r.raise_for_status()
         html = r.text
@@ -107,7 +239,7 @@ def get_from_jugandoonline(turno: str, date_iso: str) -> dict:
         if not m_date:
             m_date = re.search(r'id="MainContent_txtFecha"[^>]*value="(\d{2}/\d{2}/\d{4})"', html, re.I)
         if not m_date:
-            raise ValueError("No se encontró fecha en JugandoOnline")
+            return _parse_jugandoonline_rhome(turno, date_iso)
 
         page_date = datetime.datetime.strptime(m_date.group(1), "%d/%m/%Y").strftime("%Y-%m-%d")
         if page_date != date_iso:
@@ -125,7 +257,7 @@ def get_from_jugandoonline(turno: str, date_iso: str) -> dict:
         target_div = div_map[turno]
         start_idx = html.find(f'id="{target_div}"')
         if start_idx < 0:
-            raise ValueError(f"No se encontró sección {target_div}")
+            return _parse_jugandoonline_rhome(turno, date_iso)
 
         end_idx = len(html)
         pos = div_order.index(target_div)
@@ -154,9 +286,18 @@ def get_from_jugandoonline(turno: str, date_iso: str) -> dict:
         for cls, num in pattern.findall(section):
             if cls in class_to_city:
                 res["values"][class_to_city[cls]] = num.strip().zfill(4)
+
+        if not res["values"]:
+            alt = _parse_jugandoonline_rhome(turno, date_iso)
+            if alt["ok"] and alt["values"]:
+                return alt
+
         res["ok"] = True
     except Exception as exc:
-        res["error"] = str(exc)
+        try:
+            return _parse_jugandoonline_rhome(turno, date_iso)
+        except Exception:
+            res["error"] = str(exc)
     return res
 
 
@@ -164,12 +305,13 @@ def get_from_notitimba(turno: str, date_iso: str) -> dict:
     res = {"ok": False, "values": {}, "error": ""}
     try:
         sess = requests.Session()
-        sess.headers.update({"User-Agent": "Mozilla/5.0"})
-        sess.get("https://www.notitimba.com/lots/", timeout=20)
-        r = sess.post(
+        sess.headers.update(HTTP_HEADERS)
+        request_with_ssl_fallback("GET", "https://www.notitimba.com/lots/", session=sess)
+        r = request_with_ssl_fallback(
+            "POST",
             "https://www.notitimba.com/lots/cfms/aQsEq.php?v=1",
+            session=sess,
             headers={"Referer": "https://www.notitimba.com/lots/"},
-            timeout=20,
         )
         r.raise_for_status()
         raw = r.content.decode("iso-8859-1", errors="replace")
@@ -235,6 +377,7 @@ def resolve_consensus(
     mvd_expected = (dow <= 4 and turno in ("matutina", "nocturna")) or (dow == 5 and turno == "nocturna")
 
     sources = {
+        "lotba": get_from_lotba(turno, date_iso),
         "quesalio": get_from_quesalio(turno, date_iso),
         "notitimba": get_from_notitimba(turno, date_iso),
         "jugandoonline": get_from_jugandoonline(turno, date_iso),
@@ -244,9 +387,10 @@ def resolve_consensus(
     for s_name, s_res in sources.items():
         if s_res["ok"]:
             active_count += 1
+            log(f"SOURCE_OK_{s_name}={s_res['values']}")
         else:
-            print(f"SOURCE_WARN_{s_name}={s_res['error']}")
-    print(f"ACTIVE_SOURCES={active_count}")
+            log(f"SOURCE_WARN_{s_name}={s_res['error']}")
+    log(f"ACTIVE_SOURCES={active_count}")
 
     resolved = {}
     conflicts = []
@@ -297,7 +441,7 @@ def resolve_consensus(
             resolved[city] = {"value": top_val, "detail": detail_str}
         elif len(votes4) > 1 or suffix_conflict:
             conflicts.append(f"{city} ({detail_str})")
-        elif allow_single_source and len(votes4[top_val]) == 1:
+        elif (allow_single_source or active_count == 1) and len(votes4[top_val]) == 1:
             resolved[city] = {"value": top_val, "detail": detail_str}
         else:
             unconfirmed.append(f"{city} ({detail_str})")
@@ -380,6 +524,7 @@ def upload_to_drive(out_file: Path, date_iso: str) -> None:
         "content_b64": b64,
         "retention_days": 10,
     }
+    log(f"Subiendo {out_file.name} ({len(b64)} bytes b64) a Google Drive...")
     r = requests.post(webhook_url, json=payload, timeout=60, allow_redirects=True)
     r.raise_for_status()
     try:
@@ -389,21 +534,24 @@ def upload_to_drive(out_file: Path, date_iso: str) -> None:
 
     if not resp_json.get("ok"):
         raise RuntimeError(f"Error al subir a Google Drive: {json.dumps(resp_json, ensure_ascii=False)}")
-    print(f"GDRIVE_UPLOAD_OK={json.dumps(resp_json, ensure_ascii=False)}")
+    log(f"GDRIVE_UPLOAD_OK={json.dumps(resp_json, ensure_ascii=False)}")
 
 
 def main() -> int:
     now = ar_now()
-    turno = (os.environ.get("TURNO") or "auto").strip().lower()
-    if turno == "auto":
-        turno = detect_turno(now)
+    raw_turno = (os.environ.get("TURNO") or "auto").strip().lower()
+    raw_fecha = (os.environ.get("FECHA") or "").strip()
+
+    auto_turno, auto_fecha = detect_turno_and_date(now)
+    turno = auto_turno if raw_turno == "auto" else raw_turno
+    fecha = raw_fecha or auto_fecha
+
     if turno not in TURNO_LABELS:
         raise ValueError(f"Turno inválido: {turno}")
 
-    fecha = (os.environ.get("FECHA") or "").strip() or now.strftime("%Y-%m-%d")
     retry_seconds = int(os.environ.get("RETRY_SECONDS") or "900")
 
-    print(f"CLOUD_START fecha={fecha} turno={turno} now_ar={now.isoformat()}")
+    log(f"CLOUD_START fecha={fecha} turno={turno} now_ar={now.isoformat()}")
 
     max_attempts = 9
     max_no_results = 5
@@ -424,13 +572,13 @@ def main() -> int:
             allow_single_source=allow_single,
         )
         status = result["status"]
-        print(f"ATTEMPT={attempt} STATUS={status}")
+        log(f"ATTEMPT={attempt} STATUS={status}")
 
         if status == "OK":
             out_file = render_image(turno, fecha, result["resolved"], result["has_montevideo"])
-            print(f"OUTPUT_FILE={out_file}")
+            log(f"OUTPUT_FILE={out_file}")
             for city, info in result["resolved"].items():
-                print(f"{city}={info['value']} [{info['detail']}]")
+                log(f"{city}={info['value']} [{info['detail']}]")
             upload_to_drive(out_file, fecha)
             return 0
 
@@ -439,21 +587,21 @@ def main() -> int:
         elif status == "NO_RESULTS":
             no_results_count += 1
             if no_results_count >= max_no_results:
-                print(f"Sin resultados publicados tras {no_results_count} intentos (posible feriado o sin sorteo).")
+                log(f"Sin resultados publicados tras {no_results_count} intentos (posible feriado o sin sorteo).")
                 return 0
         elif status == "CONFLICT":
             single_source_count = 0
-            print(f"CONFLICTS={result['conflicts']}")
+            log(f"CONFLICTS={result['conflicts']}")
         elif status == "INCOMPLETE":
-            print(f"MISSING={result['missing']} UNCONFIRMED={result['unconfirmed']}")
+            log(f"MISSING={result['missing']} UNCONFIRMED={result['unconfirmed']}")
             if result["unconfirmed"]:
                 single_source_count += 1
 
         if attempt < max_attempts:
-            print(f"Esperando {retry_seconds}s para reintento {attempt + 1}...")
+            log(f"Esperando {retry_seconds}s para reintento {attempt + 1}...")
             time.sleep(retry_seconds)
 
-    print("Se alcanzó el máximo de reintentos sin completar la planilla.")
+    log("Se alcanzó el máximo de reintentos sin completar la planilla.")
     return 1
 
 
