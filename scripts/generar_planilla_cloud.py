@@ -37,6 +37,28 @@ TURNO_LABELS = {
     "nocturna": "NOCTURNA 21:00",
 }
 
+MIN_DRAW_MINUTES = {
+    "previa": 10 * 60 + 20,
+    "primera": 12 * 60 + 5,
+    "matutina": 15 * 60 + 5,
+    "vespertina": 18 * 60 + 5,
+    "nocturna": 21 * 60 + 5,
+}
+
+FIXED_HOLIDAYS_MMDD = {"01-01", "05-01", "12-08", "12-25"}
+SPECIFIC_HOLIDAYS_ISO = {
+    "2026-12-08",
+    "2026-12-25",
+    "2027-01-01",
+    "2027-03-24",
+    "2027-04-02",
+    "2027-05-01",
+    "2027-05-25",
+    "2027-07-09",
+    "2027-12-08",
+    "2027-12-25",
+}
+
 CORE_CITIES = ["Ciudad", "Provincia", "Santa Fe", "Córdoba", "Entre Ríos"]
 ALL_CITIES = CORE_CITIES + ["Montevideo"]
 
@@ -68,9 +90,18 @@ def ar_now() -> datetime.datetime:
     return datetime.datetime.now(AR_TZ)
 
 
+def is_no_quiniela_day(date_iso: str) -> bool:
+    dt = datetime.date.fromisoformat(date_iso)
+    if dt.weekday() == 6:  # Domingo
+        return True
+    if date_iso[5:10] in FIXED_HOLIDAYS_MMDD:
+        return True
+    if date_iso in SPECIFIC_HOLIDAYS_ISO:
+        return True
+    return False
+
+
 def detect_turno_and_date(now_dt: datetime.datetime) -> tuple[str, str]:
-    # Si un cron nocturno (21:30 AR) se demora en GitHub Actions y arranca después de las 00:00 AR,
-    # entre 00:00 y 06:59 AR corresponde a la Nocturna del día anterior.
     if now_dt.hour < 7:
         prev_day = (now_dt - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
         return "nocturna", prev_day
@@ -186,118 +217,111 @@ def get_from_quesalio(turno: str, date_iso: str) -> dict:
     return res
 
 
-def _parse_jugandoonline_rhome(turno: str, date_iso: str) -> dict:
-    res = {"ok": False, "values": {}, "error": ""}
-    r = request_with_ssl_fallback("GET", "https://www.jugandoonline.com.ar/rHome.aspx", headers=HTTP_HEADERS)
-    r.raise_for_status()
-    clean = re.sub(r"<script[\s\S]*?</script>", " ", r.text, flags=re.I)
-    clean = re.sub(r"<style[\s\S]*?</style>", " ", clean, flags=re.I)
-    clean = re.sub(r"<[^>]+>", " ", clean)
-    clean = re.sub(r"\s+", " ", clean).strip()
-
-    dt = datetime.date.fromisoformat(date_iso)
-    m_hdr = re.search(r"Sorteos\s+del\s+(?:[A-Za-zÁÉÍÓÚáéíóúñÑ]+\s+)?(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóúñÑ]+)", clean, re.I)
-    if not m_hdr:
-        raise ValueError("No se encontró encabezado de fecha en rHome.aspx")
-
-    day_num = int(m_hdr.group(1))
-    month_name = m_hdr.group(2).lower().replace("setiembre", "septiembre")
-    expected_month = SPANISH_MONTHS[dt.month]
-    if day_num != dt.day or month_name != expected_month:
-        res["error"] = f"Fecha rHome ({day_num} {month_name}) != {date_iso}"
-        return res
-
-    turno_idx = {"previa": 1, "primera": 2, "matutina": 3, "vespertina": 4, "nocturna": 5}[turno]
-    for city in ALL_CITIES:
-        city_esc = re.escape(city)
-        pat = (
-            rf"{city_esc}\s+Previa\s+(\d{{4}}|-{2,4})\s+Primera\s+(\d{{4}}|-{2,4})\s+"
-            rf"Matutina\s+(\d{{4}}|-{2,4})\s+Vespertina\s+(\d{{4}}|-{2,4})\s+Nocturna\s+(\d{{4}}|-{2,4})"
-        )
-        m = re.search(pat, clean, re.I)
-        if m:
-            cand = m.group(turno_idx).strip()
-            if re.fullmatch(r"\d{4}", cand):
-                res["values"][city] = cand
-
-    res["ok"] = True
-    return res
-
-
 def get_from_jugandoonline(turno: str, date_iso: str) -> dict:
+    """
+    Usa rHome.aspx como filtro obligatorio porque muestra '----' en turnos aún no sorteados y feriados
+    (a diferencia de SorteosQuiniela3.aspx, que cambia MainContent_txtFecha a hoy pero mantiene números viejos).
+    Solo usa SorteosQuiniela3.aspx para obtener la 4ta cifra de Montevideo cuando las 3 últimas cifras coinciden.
+    """
     res = {"ok": False, "values": {}, "error": ""}
     try:
-        r = request_with_ssl_fallback(
-            "GET",
-            "https://www.jugandoonline.com.ar/SorteosQuiniela3.aspx",
-            headers=HTTP_HEADERS,
-        )
+        r = request_with_ssl_fallback("GET", "https://www.jugandoonline.com.ar/rHome.aspx", headers=HTTP_HEADERS)
         r.raise_for_status()
-        html = r.text
+        home_html = r.text
 
-        m_date = re.search(r'value="(\d{2}/\d{2}/\d{4})"[^>]*id="MainContent_txtFecha"', html, re.I)
-        if not m_date:
-            m_date = re.search(r'id="MainContent_txtFecha"[^>]*value="(\d{2}/\d{2}/\d{4})"', html, re.I)
-        if not m_date:
-            return _parse_jugandoonline_rhome(turno, date_iso)
-
-        page_date = datetime.datetime.strptime(m_date.group(1), "%d/%m/%Y").strftime("%Y-%m-%d")
-        if page_date != date_iso:
-            res["error"] = f"Fecha de página ({page_date}) != {date_iso}"
-            return res
-
-        div_map = {
-            "previa": "MainContent_DivLaPrevia",
-            "primera": "MainContent_DivLaPrimera",
-            "matutina": "MainContent_DivMatutina",
-            "vespertina": "MainContent_DivVespertina",
-            "nocturna": "MainContent_DivNocturna",
-        }
-        div_order = list(div_map.values())
-        target_div = div_map[turno]
-        start_idx = html.find(f'id="{target_div}"')
-        if start_idx < 0:
-            return _parse_jugandoonline_rhome(turno, date_iso)
-
-        end_idx = len(html)
-        pos = div_order.index(target_div)
-        for next_div in div_order[pos + 1 :]:
-            idx = html.find(f'id="{next_div}"', start_idx + 1)
-            if idx > start_idx:
-                end_idx = idx
-                break
-
-        section = html[start_idx:end_idx]
-        class_to_city = {
-            "Ciudad": "Ciudad",
-            "ProvBsAs": "Provincia",
-            "SantaFe": "Santa Fe",
-            "Cordoba": "Córdoba",
-            "EntreRios": "Entre Ríos",
-            "Montevideo": "Montevideo",
-        }
-
-        pattern = re.compile(
-            r'<div class="sorteos-enzo">\s*<div class="([^"]+)">[^<]+</div>\s*'
-            r'<div class="col1 clearfix">\s*<div class="Pos cabeza">1</div>\s*'
-            r'<div class="Num cabeza">\s*(\d{3,4})\s*</div>',
+        m_lbl = re.search(
+            r'id="MainContent_lblFecha"[^>]*>\s*Sorteos\s+del\s+(?:[A-Za-zÁÉÍÓÚáéíóúñÑ]+\s+)?(\d{1,2})\s+de\s+([A-Za-zÁÉÍÓÚáéíóúñÑ]+)',
+            home_html,
             re.I,
         )
-        for cls, num in pattern.findall(section):
-            if cls in class_to_city:
-                res["values"][class_to_city[cls]] = num.strip().zfill(4)
+        if not m_lbl:
+            raise ValueError("No se encontró MainContent_lblFecha en rHome.aspx")
 
-        if not res["values"]:
-            alt = _parse_jugandoonline_rhome(turno, date_iso)
-            if alt["ok"] and alt["values"]:
-                return alt
+        dt = datetime.date.fromisoformat(date_iso)
+        day_num = int(m_lbl.group(1))
+        month_name = m_lbl.group(2).lower().replace("setiembre", "septiembre")
+        expected_month = SPANISH_MONTHS[dt.month]
+        if day_num != dt.day or month_name != expected_month:
+            res["error"] = f"Fecha rHome ({day_num} de {month_name}) != {date_iso}"
+            return res
+
+        now_check = ar_now()
+        is_today = date_iso == now_check.strftime("%Y-%m-%d")
+        now_mins = now_check.hour * 60 + now_check.minute
+
+        div_to_city = {
+            "MainContent_CabezasHoyCiudadDiv": "Ciudad",
+            "MainContent_CabezasHoyProvBsAsDiv": "Provincia",
+            "MainContent_CabezasHoySantaFeDiv": "Santa Fe",
+            "MainContent_CabezasHoyCordobaDiv": "Córdoba",
+            "MainContent_CabezasHoyEntreRiosDiv": "Entre Ríos",
+            "MainContent_CabezasHoyMontevideoDiv": "Montevideo",
+        }
+        t_label = {
+            "previa": "Previa",
+            "primera": "Primera",
+            "matutina": "Matutina",
+            "vespertina": "Vespertina",
+            "nocturna": "Nocturna",
+        }[turno]
+
+        mvd_suffix3 = None
+        for div_id, city in div_to_city.items():
+            if city == "Montevideo" and is_today:
+                if turno == "matutina" and now_mins < 15 * 60 + 5:
+                    continue
+                if turno == "nocturna" and now_mins < 21 * 60 + 5:
+                    continue
+            idx = home_html.find(f'id="{div_id}"')
+            if idx < 0:
+                continue
+            chunk = home_html[idx : idx + 3500]
+            m_val = re.search(
+                rf">{t_label}</(?:span|a)>\s*<br\s*/?>\s*<(?:span|a)[^>]*>\s*(\d{{3,4}}|-+)\s*</(?:span|a)>",
+                chunk,
+                re.I,
+            )
+            if m_val:
+                raw_val = m_val.group(1).strip()
+                if re.fullmatch(r"\d{4}", raw_val):
+                    res["values"][city] = raw_val
+                elif re.fullmatch(r"\d{3}", raw_val):
+                    if city == "Montevideo":
+                        mvd_suffix3 = raw_val
+                    else:
+                        res["values"][city] = raw_val.zfill(4)
+
+        if mvd_suffix3:
+            try:
+                r_sq = request_with_ssl_fallback(
+                    "GET",
+                    "https://www.jugandoonline.com.ar/SorteosQuiniela3.aspx",
+                    headers=HTTP_HEADERS,
+                )
+                r_sq.raise_for_status()
+                div_map = {"matutina": "MainContent_DivMatutina", "nocturna": "MainContent_DivNocturna"}
+                t_div = div_map.get(turno)
+                if t_div:
+                    s_idx = r_sq.text.find(f'id="{t_div}"')
+                    if s_idx >= 0:
+                        sub = r_sq.text[s_idx : s_idx + 25000]
+                        m_mvd4 = re.search(
+                            r'<div class="sorteos-enzo">\s*<div class="Montevideo">[^<]+</div>\s*'
+                            r'<div class="col1 clearfix">\s*<div class="Pos cabeza">1</div>\s*'
+                            r'<div class="Num cabeza">\s*(\d{4})\s*</div>',
+                            sub,
+                            re.I,
+                        )
+                        if m_mvd4 and m_mvd4.group(1).endswith(mvd_suffix3):
+                            res["values"]["Montevideo"] = m_mvd4.group(1)
+                        else:
+                            res["values"]["Montevideo"] = mvd_suffix3
+            except Exception:
+                res["values"]["Montevideo"] = mvd_suffix3
 
         res["ok"] = True
     except Exception as exc:
-        try:
-            return _parse_jugandoonline_rhome(turno, date_iso)
-        except Exception:
-            res["error"] = str(exc)
+        res["error"] = str(exc)
     return res
 
 
@@ -370,7 +394,6 @@ def resolve_consensus(
     turno: str,
     date_iso: str,
     allow_missing_montevideo: bool = False,
-    allow_single_source: bool = False,
 ) -> dict:
     draw_date = datetime.date.fromisoformat(date_iso)
     dow = draw_date.weekday()  # 0=Mon .. 5=Sat, 6=Sun
@@ -437,12 +460,11 @@ def resolve_consensus(
         is_tie = len(sorted_items) > 1 and sorted_items[1][1] == top_count
         suffix_conflict = any(not top_val.endswith(suf) for _, suf in suffix_votes)
 
+        # Regla estricta: SIEMPRE se exigen al menos 2 fuentes coincidentes (jamás fuente única).
         if top_count >= 2 and not is_tie and (not suffix_conflict or len(votes4[top_val]) >= 2):
             resolved[city] = {"value": top_val, "detail": detail_str}
         elif len(votes4) > 1 or suffix_conflict:
             conflicts.append(f"{city} ({detail_str})")
-        elif (allow_single_source or active_count == 1) and len(votes4[top_val]) == 1:
-            resolved[city] = {"value": top_val, "detail": detail_str}
         else:
             unconfirmed.append(f"{city} ({detail_str})")
             if city != "Montevideo":
@@ -474,7 +496,7 @@ def render_image(turno: str, date_iso: str, resolved: dict, has_mvd: bool) -> Pa
             ("Entre Ríos", 1025.6),
             ("Montevideo", 1170.0),
         ]
-        num_px = 64  # 48pt * 96 / 72
+        num_px = 64
     else:
         template_path = TEMPLATES_DIR / "planilla_nb_sin_montevideo.jpg"
         rows = [
@@ -484,21 +506,19 @@ def render_image(turno: str, date_iso: str, resolved: dict, has_mvd: bool) -> Pa
             ("Córdoba", 983.7),
             ("Entre Ríos", 1153.3),
         ]
-        num_px = 67  # 50pt * 96 / 72
+        num_px = 67
 
     font_path = FONTS_DIR / "Montserrat-ExtraBold.ttf"
-    turno_font = ImageFont.truetype(str(font_path), 37)  # 27.5pt * 96 / 72
+    turno_font = ImageFont.truetype(str(font_path), 37)
     num_font = ImageFont.truetype(str(font_path), num_px)
 
     img = Image.open(template_path).convert("RGB")
     draw = ImageDraw.Draw(img)
 
-    # Green pill center: x=[97..977] -> cx=537, y=[272..352] -> cy=312
     turno_text = f"{TURNO_LABELS[turno]}  •  {draw_date.strftime('%d/%m/%Y')}"
     draw.text((537, 314), turno_text, font=turno_font, fill=(0, 38, 18), anchor="mm")
     draw.text((537, 312), turno_text, font=turno_font, fill=(255, 255, 255), anchor="mm")
 
-    # Elevated white badges center: x=[664..978] -> cx=821
     for city, cy in rows:
         val = resolved[city]["value"]
         draw.text((821, cy + 2), val, font=num_font, fill=(0, 34, 82), anchor="mm")
@@ -550,8 +570,17 @@ def main() -> int:
         raise ValueError(f"Turno inválido: {turno}")
 
     retry_seconds = int(os.environ.get("RETRY_SECONDS") or "900")
-
     log(f"CLOUD_START fecha={fecha} turno={turno} now_ar={now.isoformat()}")
+
+    if is_no_quiniela_day(fecha):
+        log(f"STATUS=HOLIDAY_NO_DRAW fecha={fecha} (domingo o feriado nacional sin Quiniela).")
+        return 0
+
+    if fecha == now.strftime("%Y-%m-%d"):
+        curr_mins = now.hour * 60 + now.minute
+        if curr_mins < MIN_DRAW_MINUTES[turno]:
+            log(f"STATUS=TOO_EARLY_FOR_DRAW turno={turno} now_ar={now.strftime('%H:%M')} (aún no sorteó).")
+            return 0
 
     max_attempts = 9
     max_no_results = 5
@@ -559,17 +588,14 @@ def main() -> int:
 
     mvd_missing_count = 0
     no_results_count = 0
-    single_source_count = 0
 
     for attempt in range(1, max_attempts + 1):
         allow_mvd = mvd_missing_count >= (max_mvd_only - 1)
-        allow_single = single_source_count >= 4
 
         result = resolve_consensus(
             turno=turno,
             date_iso=fecha,
             allow_missing_montevideo=allow_mvd,
-            allow_single_source=allow_single,
         )
         status = result["status"]
         log(f"ATTEMPT={attempt} STATUS={status}")
@@ -590,19 +616,16 @@ def main() -> int:
                 log(f"Sin resultados publicados tras {no_results_count} intentos (posible feriado o sin sorteo).")
                 return 0
         elif status == "CONFLICT":
-            single_source_count = 0
             log(f"CONFLICTS={result['conflicts']}")
         elif status == "INCOMPLETE":
             log(f"MISSING={result['missing']} UNCONFIRMED={result['unconfirmed']}")
-            if result["unconfirmed"]:
-                single_source_count += 1
 
         if attempt < max_attempts:
             log(f"Esperando {retry_seconds}s para reintento {attempt + 1}...")
             time.sleep(retry_seconds)
 
-    log("Se alcanzó el máximo de reintentos sin completar la planilla.")
-    return 1
+    log("Se alcanzó el máximo de reintentos sin completar la planilla (menos de 2 fuentes coincidentes).")
+    return 0
 
 
 if __name__ == "__main__":
